@@ -255,6 +255,100 @@ async def _fetch_attachments(attachments: list, work_dir: Path) -> list[str]:
     return fetched
 
 
+# ---- images the agent wants to show: it marks them, we upload them and attach them to the reply ----
+#
+# Two explicit markers (nothing is guessed from the file system):
+#   ```sijba-attach            one image path per line
+#   path/to/image.png
+#   ```
+#   ![caption](path/to/image.png)        markdown image with a local path
+# Markers inside code (a fenced block or `inline code`) are examples and are left alone. The files are
+# uploaded to Core (/api/upload); only an id travels with the reply, the app fetches the picture itself.
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}  # no svg: the app cannot show it inline
+MAX_IMAGES_PER_REPLY = 6
+MAX_IMAGE_BYTES = 20 * 1024 * 1024  # Core refuses uploads over 25 MB
+_ATTACH_BLOCK_RE = re.compile(r"```sijba-attach[ \t]*\n(.*?)\n?```[ \t]*\n?", re.DOTALL)
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+_CODE_RE = re.compile(r"(```.*?```|`[^`\n]*`)", re.DOTALL)
+SESSION_HINT = (
+    "[sijba] To show the user an image, put its path (inside the project folder) in a block:\n"
+    "```sijba-attach\npath/to/image.png\n```\n"
+    "or use a markdown image with a local path. Do not paste image data.\n\n"
+)
+
+
+def _resolve_image(raw: str, work_dir: Path) -> Path | None:
+    """The file `raw` names, if it is an image inside work_dir (symlinks resolved) and small enough."""
+    raw = raw.strip().strip("'\"")
+    if not raw or "://" in raw:
+        return None
+    root = work_dir.resolve()
+    cand = Path(os.path.expanduser(raw))
+    try:
+        real = (cand if cand.is_absolute() else root / cand).resolve()
+        if (real.suffix.lower() in IMAGE_EXTS and real.is_file() and root in real.parents
+                and 0 < real.stat().st_size <= MAX_IMAGE_BYTES):
+            return real
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _extract_images(text: str, work_dir: Path) -> tuple[str, list[Path]]:
+    """(text without the sijba-attach blocks and the attached markdown images, the images to upload)."""
+    raw: list[str] = []
+    for m in _ATTACH_BLOCK_RE.finditer(text or ""):
+        raw += [ln for ln in m.group(1).splitlines() if ln.strip()]
+    text = _ATTACH_BLOCK_RE.sub("", text or "")
+    seen: dict[Path, None] = {}
+    for r in raw:
+        p = _resolve_image(r, work_dir)
+        if p:
+            seen.setdefault(p)
+
+    def _md(m: re.Match) -> str:  # a markdown image that became an attachment leaves the text
+        p = _resolve_image(m.group(1), work_dir)
+        if p:
+            seen.setdefault(p)
+            return ""
+        return m.group(0)
+
+    parts = _CODE_RE.split(text)  # odd entries are the code segments
+    text = "".join(part if i % 2 else _MD_IMAGE_RE.sub(_md, part) for i, part in enumerate(parts))
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return text, list(seen)[:MAX_IMAGES_PER_REPLY]
+
+
+def _upload_image(path: Path) -> dict:
+    """POST the file to Core's /api/upload (multipart, stdlib only). Returns Core's JSON."""
+    import mimetypes
+    import uuid
+    boundary = uuid.uuid4().hex
+    name = re.sub(r'["\r\n]', "_", path.name)
+    ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
+            f"Content-Type: {ctype}\r\n\r\n").encode() + path.read_bytes() + f"\r\n--{boundary}--\r\n".encode()
+    req = urllib.request.Request(
+        f"{_http_base()}/api/upload", data=body, method="POST",
+        headers={"Authorization": f"Bearer {SIJBA_TOKEN}", "User-Agent": "sijba-claude-headless-plugin/1.0",
+                 "Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return json.loads(resp.read())
+
+
+async def _upload_images(paths: list[Path]) -> list[dict]:
+    attachments = []
+    for path in paths:
+        try:
+            res = await asyncio.to_thread(_upload_image, path)
+            attachments.append({"id": res["id"]})
+            _log(f"image attached: {path.name} ({res.get('size')} bytes)")
+        except (urllib.error.URLError, OSError, KeyError, ValueError) as exc:
+            _log(f"image upload failed ({path.name}): {exc}")
+    return attachments
+
+
 _INJECT_BLOCK_RE = re.compile(r"```sijba-inject ([^\n]+)\n(.*?)\n```", re.DOTALL)
 
 
@@ -450,7 +544,9 @@ class ClaudeSession:
                 start_new_session=True,
             )
             self.current_proc = proc
-            proc.stdin.write(text.encode())
+            # a fresh conversation: tell the agent how to show an image
+            prompt = text if self.claude_session_id else SESSION_HINT + text
+            proc.stdin.write(prompt.encode())
             await proc.stdin.drain()
             proc.stdin.close()
             final_text = ""
@@ -733,11 +829,12 @@ class PluginClient:
             oldest = next(iter(self._completed_replies))
             self._completed_replies.pop(oldest, None)
 
-    async def _reply(self, channel_id: str, envelope_id: str, text: str) -> None:
+    async def _reply(self, channel_id: str, envelope_id: str, text: str, attachments: list | None = None) -> None:
         try:
             await self.ws.send(json.dumps({
                 "type": "reply", "channel": channel_id, "envelope_id": envelope_id,
                 "text": text, "continue": True,
+                **({"attachments": attachments} if attachments else {}),
             }))
         except Exception as exc:
             _log(f"Failed to send reply: {exc}")
@@ -966,8 +1063,10 @@ class PluginClient:
             except Exception as exc:
                 _log(f"Failed to send inject to {target!r}: {exc}")
 
+        reply_text, image_paths = _extract_images(reply_text, WORK_DIR)
+        images = await _upload_images(image_paths)
         self._remember_reply(envelope_id, reply_text)
-        await self._reply(channel_id, envelope_id, reply_text)
+        await self._reply(channel_id, envelope_id, reply_text, images)
 
     async def run_forever(self):
         loop = asyncio.get_event_loop()
