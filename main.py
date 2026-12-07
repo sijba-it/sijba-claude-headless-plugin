@@ -90,7 +90,7 @@ if not REGISTRY_FILE:
     sys.exit(1)
 
 PLUGIN_ID = f"{PLUGIN_NAME}-{PROJECT_NAME}"
-COMMANDS = "/archive, /pause, /reset, /kill, /model [name], /mode [name], /log [n]"
+COMMANDS = "/archive, /pause, /reset, /kill, /session [id], /model [name], /mode [name], /log [n]"
 CHANNEL_ID = f"{PLUGIN_NAME}:{PROJECT_NAME}"
 
 # Per-project model / permission-mode override — same shape/rationale as
@@ -136,6 +136,29 @@ def _load_config() -> dict:
 
 def _save_config(cfg: dict) -> None:
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2))
+
+
+# The claude conversation this project continues. Kept in CONFIG_PATH so a restart of the plugin
+# (or a move to another host together with ~/.claude/projects/<dir>/<id>.jsonl) resumes the same
+# conversation instead of starting a new one. /reset and a failed resume clear it.
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+def saved_session_id() -> str | None:
+    sid = _load_config().get("session_id")
+    return sid if isinstance(sid, str) and _SESSION_ID_RE.match(sid) else None
+
+
+def save_session_id(sid: str | None) -> None:
+    try:
+        cfg = _load_config()
+        if sid:
+            cfg["session_id"] = sid
+        else:
+            cfg.pop("session_id", None)
+        _save_config(cfg)
+    except OSError as exc:
+        _log(f"could not save session id to {CONFIG_PATH}: {exc}")
 
 
 def current_model() -> str:
@@ -490,19 +513,28 @@ class ClaudeSession:
 
     def __init__(self, work_dir: Path):
         self.work_dir = work_dir
-        self.claude_session_id: str | None = None
+        self.claude_session_id: str | None = saved_session_id()
         self.current_proc: asyncio.subprocess.Process | None = None
         self._killed = False
         self.last_served: str | None = None   # model that wrote the last turn's answer
         self.last_fallback: str | None = None
 
+    def remember_session(self, sid: str | None) -> None:
+        """Set the conversation id and persist it (only when it changed)."""
+        if sid != self.claude_session_id:
+            self.claude_session_id = sid
+            save_session_id(sid)
+
     async def start(self):
-        _log("Claude session ready (print mode)")
+        if self.claude_session_id:
+            _log(f"Claude session ready (print mode) - resuming saved session {self.claude_session_id}")
+        else:
+            _log("Claude session ready (print mode)")
 
     async def reset(self) -> None:
         """Drop the remembered session id — the next turn omits --resume and
         starts a brand-new conversation."""
-        self.claude_session_id = None
+        self.remember_session(None)
         _log("Claude session reset")
 
     async def kill(self) -> bool:
@@ -568,7 +600,7 @@ class ClaudeSession:
                     if etype == "system" and event.get("subtype") == "init":
                         model = event.get("model", model)
                         if event.get("session_id"):
-                            self.claude_session_id = event["session_id"]
+                            self.remember_session(event["session_id"])
                     elif etype == "system" and event.get("subtype") in FALLBACK_SUBTYPES:
                         # claude switched models mid-turn (safeguard refusal, overload, consent, ...)
                         to = _first(event, "fallback_model", "fallbackModel", "to_model", "toModel")
@@ -598,7 +630,7 @@ class ClaudeSession:
                         final_text = _truncate(event.get("result") or "")
                         usage = event.get("usage") or {}
                         if event.get("session_id"):
-                            self.claude_session_id = event["session_id"]
+                            self.remember_session(event["session_id"])
 
             async def _pump_stderr() -> None:
                 while True:
@@ -635,7 +667,7 @@ class ClaudeSession:
             if self._killed:
                 return {"text": "(turn killed via /kill)", "request_id": request_id}
             if (proc.returncode != 0 or result.get("is_error")) and not final_text:
-                self.claude_session_id = None
+                self.remember_session(None)
                 detail = stderr_text or f"exited {proc.returncode}, no output"
                 _log(f"invocation failed (exit {proc.returncode}) — session reset")
                 return {
@@ -947,6 +979,22 @@ class PluginClient:
             self.exit_code = code
             self.shutdown_event.set()
             await self.ws.close()
+            return True
+
+        if cmd == "session":
+            arg = rest.strip()
+            sid = self.session.claude_session_id
+            if not arg:
+                reply = (f"Session {sid} (kept in {CONFIG_PATH.name}, survives restarts). "
+                         f"On another host: claude --resume {sid}") if sid else \
+                        "No session yet - the next message starts one. /session <id> continues an existing one."
+            elif _SESSION_ID_RE.match(arg):
+                self.session.remember_session(arg)
+                reply = f"Session set to {arg} - the next message continues it."
+            else:
+                reply = "Usage: /session [<id>] - the id is a claude session id (see `claude --resume`)."
+            self._remember_reply(envelope_id, reply)
+            await self._reply(channel_id, envelope_id, reply)
             return True
 
         if cmd == "reset":

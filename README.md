@@ -51,6 +51,9 @@ In-channel commands (handled locally, never reach claude):
 
 - `/archive` / `/pause` — set the project's status in `REGISTRY_FILE`, exit 90 / 91.
 - `/reset` — forget the session id; the next turn starts a fresh conversation.
+- `/session [id]` — show the conversation this project continues, or continue another one (a `claude`
+  session id). The id is kept in `WORK_DIR/.claude-headless.json`, so the conversation survives a restart of
+  the plugin; `/reset` and a failed resume clear it.
 - `/kill` — abort the running turn (incl. the shell commands claude started), then reset.
   Handled immediately, not queued behind the running turn.
 - `/model [name]` — one command for everything:
