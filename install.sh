@@ -52,9 +52,15 @@ main() {
   fi
 
   # venv
-  if [ ! -x "$home/.venv/bin/python" ]; then
+  # A venv without pip is broken (python3-venv missing: python3 -m venv leaves bin/python behind but no
+  # pip), so test for pip, not python, and rebuild such a leftover.
+  if [ ! -x "$home/.venv/bin/pip" ]; then
     say "creating venv"
-    python3 -m venv "$home/.venv"
+    rm -rf "$home/.venv"
+    python3 -m venv "$home/.venv" \
+      || { rm -rf "$home/.venv"; die "creating the venv failed - install it (Debian/Ubuntu: apt install python3-venv) and run this again"; }
+    [ -x "$home/.venv/bin/pip" ] \
+      || { rm -rf "$home/.venv"; die "the venv has no pip - install python3-venv (apt install python3-venv) and run this again"; }
   fi
   say "installing python deps"
   retry "$home/.venv/bin/pip" install -q --upgrade websockets
